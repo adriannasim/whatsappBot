@@ -1,0 +1,298 @@
+diff --git a/src/connection.js b/src/connection.js
+--- a/src/connection.js
++++ b/src/connection.js
+@@ -1,6 +1,7 @@
+ import { chmod, lstat, mkdir } from 'node:fs/promises';
+ import path from 'node:path';
+ import { normalizeJid } from './adapter.js';
++import { fetchWhatsAppVersion } from './whatsapp-version.js';
+ 
+ async function loadBaileys() {
+   const [baileys, { default: pino }] = await Promise.all([
+@@ -32,6 +33,7 @@
+   log = NOOP,
+   getMessage = async () => undefined,
+   loadDependencies = loadBaileys,
++  fetchVersion = fetchWhatsAppVersion,
+   setTimeoutImpl = setTimeout,
+   clearTimeoutImpl = clearTimeout,
+   maxReconnectAttempts = 10,
+@@ -39,7 +41,7 @@
+   reconnectMaxMs = 30_000,
+ } = {}) {
+   if (typeof authDir !== 'string' || !authDir.trim()) throw new TypeError('WA_AUTH_DIR must be a directory path.');
+-  for (const callback of [onMessages, onReplayMessages, onMessageChanges, onChatMessagesDeleted, onOpen, onQR, onDisconnect, onFatal, log, getMessage, loadDependencies, setTimeoutImpl, clearTimeoutImpl]) {
++  for (const callback of [onMessages, onReplayMessages, onMessageChanges, onChatMessagesDeleted, onOpen, onQR, onDisconnect, onFatal, log, getMessage, loadDependencies, fetchVersion, setTimeoutImpl, clearTimeoutImpl]) {
+     if (typeof callback !== 'function') throw new TypeError('Connection callbacks must be functions.');
+   }
+   if (!Number.isSafeInteger(maxReconnectAttempts) || maxReconnectAttempts < 0
+@@ -51,6 +53,7 @@
+   const directory = path.resolve(authDir);
+   let deps;
+   let auth;
++  let version;
+   let current;
+   let cleanup;
+   let generation = 0;
+@@ -129,6 +132,7 @@
+     await Promise.allSettled([...closing]);
+     if (stopped || failed) return;
+     const socket = deps.makeSocket({
++      version: [...version],
+       auth: {
+         creds: auth.state.creds,
+         keys: deps.cacheKeys(auth.state.keys, deps.logger),
+@@ -235,11 +239,22 @@
+         if (stopped) return;
+         deps = await loadDependencies();
+         if (stopped) return;
++        try {
++          version = await fetchVersion();
++        } catch {
++          throw Object.assign(new Error('Could not fetch the current WhatsApp Web version. Check outbound access to raw.githubusercontent.com and restart the bot.'), { code: 'WHATSAPP_VERSION_UNAVAILABLE' });
++        }
++        if (stopped) return;
++        note(`Using WhatsApp Web version ${version.join('.')}.`);
+         auth = await deps.useAuthState(directory);
+         if (stopped) return;
+         await connect();
+-      } catch {
+-        if (stopped) return;
++      } catch (error) {
++        if (stopped) return;
++        if (error?.code === 'WHATSAPP_VERSION_UNAVAILABLE') {
++          fail('WHATSAPP_VERSION_UNAVAILABLE');
++          throw error;
++        }
+         fail('WHATSAPP_START_FAILED');
+         throw Object.assign(new Error('Could not start WhatsApp. Check the Baileys installation and private authentication directory.'), { code: 'WHATSAPP_START_FAILED' });
+       }
+diff --git a/src/index.js b/src/index.js
+--- a/src/index.js
++++ b/src/index.js
+@@ -46,6 +46,7 @@
+ }
+ 
+ const failureMessages = {
++  WHATSAPP_VERSION_UNAVAILABLE: 'Could not fetch the current WhatsApp Web version. Check outbound access to raw.githubusercontent.com and restart the bot. Your saved WhatsApp session has been kept.',
+   WHATSAPP_LOGGED_OUT: 'WhatsApp logged out this linked device. Stop the bot, move the private WA_AUTH_DIR aside, then restart and pair again.',
+   WHATSAPP_SESSION_INVALID: 'WhatsApp could not use this session. Stop the bot, move the private WA_AUTH_DIR aside, and pair again.',
+   WHATSAPP_CONNECTION_REPLACED: 'Another connection replaced this bot. Run only one instance for each WhatsApp session.',
+diff --git a/test/connection.test.js b/test/connection.test.js
+--- a/test/connection.test.js
++++ b/test/connection.test.js
+@@ -65,6 +65,7 @@
+     onFatal: code => errors.push(code),
+     log: message => logs.push(message),
+     loadDependencies: async () => fake,
++    fetchVersion: async () => [2, 3000, 1057620564],
+     setTimeoutImpl: (callback, delay) => { timerJobs.set(++serial, { callback, delay }); return serial; },
+     clearTimeoutImpl: id => timerJobs.delete(id),
+     ...options,
+@@ -92,6 +93,7 @@
+   assert.equal(f.counts().authLoads, 1);
+   assert.equal((await stat(f.authDir)).mode & 0o777, 0o700);
+   const config = f.configs[0];
++  assert.deepEqual(config.version, [2, 3000, 1057620564]);
+   assert.equal(config.syncFullHistory, false);
+   assert.equal(config.enableRecentMessageCache, false);
+   assert.equal(config.markOnlineOnConnect, false);
+@@ -289,7 +291,8 @@
+   f.sockets[0].ev.emit('connection.update', { qr: 'secret' });
+   assert.equal(await f.configs[0].getMessage({}), undefined);
+   await flush();
+-  assert.equal(f.logs.length, 2);
++  assert.ok(f.logs.includes('Could not process an incoming WhatsApp command.'));
++  assert.ok(f.logs.includes('Could not display the WhatsApp pairing QR.'));
+   assert.doesNotMatch(f.logs.join('\n'), /private|secret/);
+ });
+ 
+@@ -304,3 +307,45 @@
+   await connection.stop();
+   assert.equal(loaded, false);
+ });
++
++test('uses the fetched version on every reconnect without replacing the saved account', async t => {
++  const selectedVersion = [2, 3000, 1057620564];
++  let fetches = 0;
++  const f = await fixture(t, { fetchVersion: async () => { fetches++; return selectedVersion; } });
++  await f.connection.start();
++  f.configs[0].version[2] = 1; // A socket cannot mutate the version retained for reconnects.
++  f.close(405);
++  await f.fireTimer();
++  assert.equal(fetches, 1);
++  assert.equal(f.configs.length, 2);
++  assert.deepEqual(f.configs[1].version, selectedVersion);
++  assert.equal(f.configs[1].auth.creds, f.state.creds);
++  assert.equal(f.counts().authLoads, 1);
++  assert.equal(f.sockets[0].loggedOut, 0);
++});
++
++test('unavailable version stops before loading credentials or opening an outdated socket', async t => {
++  const f = await fixture(t, { fetchVersion: async () => { throw new Error('private upstream error'); } });
++  await assert.rejects(f.connection.start(), {
++    code: 'WHATSAPP_VERSION_UNAVAILABLE',
++    message: /Could not fetch the current WhatsApp Web version/,
++  });
++  assert.deepEqual(f.errors, ['WHATSAPP_VERSION_UNAVAILABLE']);
++  assert.equal(f.sockets.length, 0);
++  assert.equal(f.counts().authLoads, 0);
++  assert.doesNotMatch(f.logs.join('\n'), /private upstream/);
++});
++
++test('stopping during version discovery cannot start a late WhatsApp connection', async t => {
++  let ready;
++  let entered;
++  const enteredFetch = new Promise(resolve => { entered = resolve; });
++  const f = await fixture(t, { fetchVersion: () => { entered(); return new Promise(resolve => { ready = resolve; }); } });
++  const starting = f.connection.start();
++  await enteredFetch;
++  const stopping = f.connection.stop();
++  ready([2, 3000, 1057620564]);
++  await Promise.all([starting, stopping]);
++  assert.equal(f.sockets.length, 0);
++  assert.equal(f.counts().authLoads, 0);
++});
+diff --git a/src/whatsapp-version.js b/src/whatsapp-version.js
+new file mode 100644
+--- /dev/null
++++ b/src/whatsapp-version.js
+@@ -0,0 +1,58 @@
++const VERSION_URL = 'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json';
++const MAX_RESPONSE_BYTES = 4096;
++
++function unavailable() {
++  return Object.assign(new Error('Could not fetch the supported WhatsApp Web version. Check network access and try again.'), {
++    code: 'WHATSAPP_VERSION_UNAVAILABLE',
++  });
++}
++
++// rc14's bundled Web version can be rejected with 405. Baileys maintains this
++// legacy JSON endpoint for older clients (upstream PR #2990). Never silently
++// fall back to the bundled version when discovery fails.
++export async function fetchWhatsAppVersion({ fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
++  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
++  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new TypeError('timeoutMs must be a positive integer');
++  const controller = new AbortController();
++  let reader;
++  let timeout;
++  const deadline = new Promise((_, reject) => {
++    timeout = setTimeout(() => { controller.abort(); reject(unavailable()); }, timeoutMs);
++  });
++  try {
++    return await Promise.race([
++      (async () => {
++        const response = await fetchImpl(VERSION_URL, {
++          method: 'GET', headers: { Accept: 'application/json' }, signal: controller.signal,
++        });
++        controller.signal.throwIfAborted();
++        if (!response.ok || Number(response.headers?.get('content-length')) > MAX_RESPONSE_BYTES) throw unavailable();
++        reader = response.body.getReader();
++        const decoder = new TextDecoder('utf-8', { fatal: true });
++        let bytes = 0;
++        let text = '';
++        while (true) {
++          const { done, value } = await reader.read();
++          controller.signal.throwIfAborted();
++          if (done) break;
++          bytes += value.byteLength;
++          if (bytes > MAX_RESPONSE_BYTES) throw unavailable();
++          text += decoder.decode(value, { stream: true });
++        }
++        const { version } = JSON.parse(text + decoder.decode());
++        if (!Array.isArray(version) || version.length !== 3
++          || !version.every(value => Number.isSafeInteger(value) && value >= 0)
++          || !version.some(value => value > 0)) throw unavailable();
++        return Object.freeze([...version]);
++      })(),
++      deadline,
++    ]);
++  } catch {
++    throw unavailable();
++  } finally {
++    clearTimeout(timeout);
++    controller.abort();
++    // Do not let an unresponsive body keep a timed-out request waiting here.
++    try { reader?.cancel().catch(() => {}); } catch { /* Best-effort cleanup. */ }
++  }
++}
+diff --git a/test/whatsapp-version.test.js b/test/whatsapp-version.test.js
+new file mode 100644
+--- /dev/null
++++ b/test/whatsapp-version.test.js
+@@ -0,0 +1,75 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { fetchWhatsAppVersion } from '../src/whatsapp-version.js';
++
++const response = value => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
++const failure = error => {
++  assert.equal(error.code, 'WHATSAPP_VERSION_UNAVAILABLE');
++  assert.equal(error.message, 'Could not fetch the supported WhatsApp Web version. Check network access and try again.');
++  return true;
++};
++
++test('fetches the maintained upstream version without credentials and returns a validated tuple', async () => {
++  const version = await fetchWhatsAppVersion({ fetchImpl: async (url, options) => {
++    assert.equal(url, 'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json');
++    assert.equal(options.method, 'GET');
++    assert.deepEqual(options.headers, { Accept: 'application/json' });
++    assert.ok(options.signal instanceof AbortSignal);
++    return response({ version: [2, 3000, 1057620564] });
++  } });
++  assert.deepEqual(version, [2, 3000, 1057620564]);
++  assert.ok(Object.isFrozen(version));
++});
++
++test('rejects invalid versions rather than falling back to the installed version', async () => {
++  for (const version of [undefined, null, '2.3000.1057620564', [], [2, 3000], [2, 3000, 1, 4],
++    ['2', 3000, 1], [2, -1, 1], [2, 3000, 1.5], [2, 3000, Number.MAX_SAFE_INTEGER + 1], [0, 0, 0]]) {
++    await assert.rejects(fetchWhatsAppVersion({ fetchImpl: async () => response({ version }) }), failure);
++  }
++  for (const body of ['null', '{bad-json', '\ufffd']) {
++    await assert.rejects(fetchWhatsAppVersion({ fetchImpl: async () => new Response(body) }), failure);
++  }
++});
++
++test('HTTP and network failures expose only fixed recovery guidance', async () => {
++  for (const status of [403, 404, 429, 503]) {
++    await assert.rejects(fetchWhatsAppVersion({ fetchImpl: async () => ({
++      ok: false, status,
++      get body() { assert.fail('An error body must not be read'); },
++    }) }), failure);
++  }
++  await assert.rejects(fetchWhatsAppVersion({ fetchImpl: async () => { throw new Error('private proxy credentials'); } }), failure);
++});
++
++test('bounds body bytes even when content-length is absent or misleading', async () => {
++  for (const headers of [{}, { 'content-length': '1' }, { 'content-length': '5000' }]) {
++    await assert.rejects(fetchWhatsAppVersion({
++      fetchImpl: async () => new Response(' '.repeat(4096) + '{"version":[2,3000,1]}', { headers }),
++    }), failure);
++  }
++});
++
++test('times out a stuck fetch and aborts the transport', async () => {
++  let signal;
++  await assert.rejects(fetchWhatsAppVersion({ timeoutMs: 15, fetchImpl: async (_url, options) => {
++    signal = options.signal;
++    return new Promise(() => {});
++  } }), failure);
++  assert.equal(signal.aborted, true);
++});
++
++test('times out a stalled body and cancels its reader', async () => {
++  let signal;
++  let cancelled = false;
++  await assert.rejects(fetchWhatsAppVersion({ timeoutMs: 15, fetchImpl: async (_url, options) => {
++    signal = options.signal;
++    return new Response(new ReadableStream({ cancel() { cancelled = true; } }));
++  } }), failure);
++  assert.equal(signal.aborted, true);
++  assert.equal(cancelled, true);
++});
++
++test('validates configuration before fetching', async () => {
++  await assert.rejects(fetchWhatsAppVersion({ fetchImpl: null }), /fetchImpl/);
++  await assert.rejects(fetchWhatsAppVersion({ timeoutMs: 0 }), /timeoutMs/);
++});

@@ -8,6 +8,7 @@ import { createSummaryService } from '../src/service.js';
 async function flow(events) {
   const requests = [];
   const replies = [];
+  const diagnostics = [];
   let reads = 0;
   let tokenReads = 0;
   const fetchImpl = async (url, init) => {
@@ -42,6 +43,7 @@ async function flow(events) {
     loadMessages: async () => { reads++; return [anchor]; },
     summarize: ai.summarize,
     reply: async (_group, _command, text) => { replies.push(text); },
+    onError: text => diagnostics.push(text),
   });
   let commandCount = 0;
   const request = () => handle({
@@ -49,7 +51,7 @@ async function flow(events) {
     mentioned: true,
     quotedId: 'anchor',
   });
-  return { request, replies, requests, reads: () => reads, tokenReads: () => tokenReads };
+  return { request, replies, requests, diagnostics, reads: () => reads, tokenReads: () => tokenReads };
 }
 
 test('account discovery and configured model produce only a completed summary in the group', async () => {
@@ -85,6 +87,27 @@ test('an interrupted stream never sends its accumulated text to WhatsApp', async
   const f = await flow([{ type: 'response.output_text.delta', delta: 'UNFINISHED PREVIEW' }]);
   assert.equal(await f.request(), 'failed');
   assert.equal(f.replies.length, 1);
-  assert.match(f.replies[0], /could not complete/);
-  assert.doesNotMatch(f.replies[0], /UNFINISHED/);
+  assert.match(f.replies[0], /connection.*ended/i);
+  assert.equal(f.diagnostics.length, 1);
+  assert.match(f.diagnostics[0], /"stage":"generation","code":"SUMMARY_STREAM_INTERRUPTED"/);
+  assert.doesNotMatch(f.replies[0] + f.diagnostics.join(''), /UNFINISHED|oauth-fixture|friends@g.us/);
+});
+
+test('completed streamed text reaches WhatsApp when the terminal event omits its output', async () => {
+  const item = { id: 'answer-fixture', type: 'message', role: 'assistant', status: 'in_progress', content: [] };
+  const f = await flow([
+    { type: 'response.output_item.added', output_index: 0, item },
+    { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'Meet at ' },
+    { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: '6pm.' },
+    { type: 'response.output_text.done', item_id: item.id, output_index: 0, content_index: 0, text: 'Meet at 6pm.' },
+    { type: 'response.output_item.done', output_index: 0, item: {
+      ...item, status: 'completed', content: [{ type: 'output_text', text: 'Meet at 6pm.' }],
+    } },
+    { type: 'response.completed', response: { status: 'completed', output: [] } },
+  ]);
+  assert.equal(await f.request(), 'summarised');
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.replies[0].match(/Meet at 6pm\./g)?.length, 1);
+  assert.deepEqual(f.diagnostics, []);
+  assert.doesNotMatch(f.replies[0], /answer-fixture|oauth-fixture/);
 });

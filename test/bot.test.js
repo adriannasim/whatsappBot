@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { createWhatsAppBot } from '../src/bot.js';
 import { HistoryUnavailableError } from '../src/history-error.js';
 
@@ -147,9 +148,9 @@ test('passes the exact command cursor and includes the anchor while filtering un
   assert.equal(reply.options.quoted, incoming);
   assert.deepEqual(reply.content.mentions, []);
   assert.equal(reply.content.linkPreview, null);
-  assert.match(reply.content.text, /Summary of 2 available messages/);
-  assert.match(reply.content.text, /Omitted 2 non-text messages/);
-  assert.match(reply.content.text, /2027-01-15T08:00:00.000Z → 2027-01-15T08:01:00.000Z/);
+  assert.match(reply.content.text, /2 messages summarised/);
+  assert.match(reply.content.text, /2 non-text messages skipped/);
+  assert.match(reply.content.text, /15 Jan 2027 · 4:00–4:01 pm MYT/);
 });
 
 test('a missing or cross-group quote requests a starting message without loading history', async t => {
@@ -224,6 +225,60 @@ test('reports the specific application-authored history failure in chat and owne
   assert.deepEqual(f.calls.errors, [`History retrieval failed: ${guidance}`]);
 });
 
+for (const loggingThrows of [false, true]) {
+  test(`default history reports an empty page and preserves recovery when logging ${loggingThrows ? 'throws' : 'succeeds'}`, async t => {
+    const errors = [];
+    const replies = [];
+    let summaries = 0;
+    let fetches = 0;
+    const ev = new EventEmitter();
+    const socket = {
+      ev,
+      async fetchMessageHistory() {
+        const session = `history-request-${++fetches}`;
+        ev.emit('messaging-history.set', {
+          syncType: 6, peerDataRequestSessionId: session, messages: [], progress: 100,
+        });
+        return session;
+      },
+      async sendMessage(groupId, content) {
+        replies.push(content.text);
+        return { key: { remoteJid: groupId, id: 'recovery-reply' }, message: { conversation: content.text } };
+      },
+    };
+    const bot = createWhatsAppBot({
+      config: { groupIds: new Set([GROUP]), maxMessages: 3000, historyTimeoutMs: 6000 },
+      getSocket: () => socket,
+      getOwnIds: () => OWN_IDS,
+      summarize: async () => { summaries++; return 'Unexpected summary'; },
+      onError: error => {
+        errors.push(error);
+        if (loggingThrows) throw new Error('Logging is unavailable');
+      },
+    });
+    t.after(() => bot.close());
+
+    assert.deepEqual(await bot.handleMessages([command()]), ['failed']);
+    const diagnostics = errors.filter(error => error.startsWith('History diagnostic: '));
+    assert.equal(diagnostics.length, 2);
+    const retryDiagnostic = JSON.parse(diagnostics[0].slice('History diagnostic: '.length));
+    assert.equal(retryDiagnostic.reason, 'empty_page_retry');
+    const diagnostic = JSON.parse(diagnostics[1].slice('History diagnostic: '.length));
+    assert.equal(diagnostic.reason, 'empty_page');
+    assert.equal(diagnostic.pages, 2);
+    assert.equal(diagnostic.retries, 1);
+    assert.equal(diagnostic.pageRows, 0);
+    assert.equal(fetches, 2);
+    assert.equal(summaries, 0);
+    assert.deepEqual(replies, ['WhatsApp returned no earlier messages. Reply to a newer message sent while the bot is connected, mention the bot, and send !summarise.']);
+    assert.equal(errors.length, 3);
+    assert.equal(errors[2], `History retrieval failed: ${replies[0]}`);
+    assert.equal(ev.listenerCount('connection.update'), 0);
+    assert.equal(ev.listenerCount('messaging-history.set'), 0);
+    assert.equal(ev.listenerCount('messages.upsert'), 0);
+  });
+}
+
 test('an unavailable anchor never calls AI even when newer text was returned', async t => {
   const f = fixture(t, { rows: [message('newer')] });
   assert.deepEqual(await f.bot.handleMessages([command()]), ['missing-history']);
@@ -244,8 +299,9 @@ for (const action of ['reconnect', 'close']) {
     assert.deepEqual(await processing, ['failed']);
     assert.equal(f.calls.inputs.length, 0);
     assert.equal(f.calls.sends.length, 0);
-    assert.equal(f.calls.errors.length, 1);
-    assert.match(f.calls.errors[0], /Check the connection/);
+    assert.equal(f.calls.errors.length, 2);
+    assert.match(f.calls.errors[0], /Summary diagnostic: .*"stage":"history"/);
+    assert.match(f.calls.errors[1], /Check the connection/);
     if (action === 'close') {
       assert.deepEqual(await f.bot.handleMessages([command('later')]), ['ignored']);
       assert.equal(await f.bot.getMessage({ remoteJid: GROUP, id: 'out-1' }), undefined);
@@ -264,7 +320,9 @@ for (const action of ['reconnect', 'close']) {
     assert.deepEqual(await processing, ['failed']);
     assert.equal(f.calls.inputs.length, 1);
     assert.equal(f.calls.sends.length, 0);
-    assert.equal(f.calls.errors.length, 1);
+    assert.equal(f.calls.errors.length, 2);
+    assert.match(f.calls.errors[0], /Summary diagnostic: .*"stage":"delivery"/);
+    assert.match(f.calls.errors[1], /Check the connection/);
   });
 }
 

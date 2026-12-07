@@ -46,6 +46,7 @@ async function stop(exitCode = 0) {
 }
 
 const failureMessages = {
+  WHATSAPP_VERSION_UNAVAILABLE: 'Could not fetch the current WhatsApp Web version. Check outbound access to raw.githubusercontent.com and restart the bot. Your saved WhatsApp session has been kept.',
   WHATSAPP_LOGGED_OUT: 'WhatsApp logged out this linked device. Stop the bot, move the private WA_AUTH_DIR aside, then restart and pair again.',
   WHATSAPP_SESSION_INVALID: 'WhatsApp could not use this session. Stop the bot, move the private WA_AUTH_DIR aside, and pair again.',
   WHATSAPP_CONNECTION_REPLACED: 'Another connection replaced this bot. Run only one instance for each WhatsApp session.',

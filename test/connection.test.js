@@ -65,6 +65,7 @@ async function fixture(t, options = {}) {
     onFatal: code => errors.push(code),
     log: message => logs.push(message),
     loadDependencies: async () => fake,
+    fetchVersion: async () => [2, 3000, 1057620564],
     setTimeoutImpl: (callback, delay) => { timerJobs.set(++serial, { callback, delay }); return serial; },
     clearTimeoutImpl: id => timerJobs.delete(id),
     ...options,
@@ -92,6 +93,7 @@ test('opens one private auth state with no full history or recent-message cache'
   assert.equal(f.counts().authLoads, 1);
   assert.equal((await stat(f.authDir)).mode & 0o777, 0o700);
   const config = f.configs[0];
+  assert.deepEqual(config.version, [2, 3000, 1057620564]);
   assert.equal(config.syncFullHistory, false);
   assert.equal(config.enableRecentMessageCache, false);
   assert.equal(config.markOnlineOnConnect, false);
@@ -289,7 +291,8 @@ test('callbacks and message retry misses cannot leak raw errors or crash the emi
   f.sockets[0].ev.emit('connection.update', { qr: 'secret' });
   assert.equal(await f.configs[0].getMessage({}), undefined);
   await flush();
-  assert.equal(f.logs.length, 2);
+  assert.ok(f.logs.includes('Could not process an incoming WhatsApp command.'));
+  assert.ok(f.logs.includes('Could not display the WhatsApp pairing QR.'));
   assert.doesNotMatch(f.logs.join('\n'), /private|secret/);
 });
 
@@ -303,4 +306,46 @@ test('authentication directory symlinks are rejected before loading credentials'
   await assert.rejects(connection.start(), { code: 'WHATSAPP_START_FAILED' });
   await connection.stop();
   assert.equal(loaded, false);
+});
+
+test('uses the fetched version on every reconnect without replacing the saved account', async t => {
+  const selectedVersion = [2, 3000, 1057620564];
+  let fetches = 0;
+  const f = await fixture(t, { fetchVersion: async () => { fetches++; return selectedVersion; } });
+  await f.connection.start();
+  f.configs[0].version[2] = 1; // A socket cannot mutate the version retained for reconnects.
+  f.close(405);
+  await f.fireTimer();
+  assert.equal(fetches, 1);
+  assert.equal(f.configs.length, 2);
+  assert.deepEqual(f.configs[1].version, selectedVersion);
+  assert.equal(f.configs[1].auth.creds, f.state.creds);
+  assert.equal(f.counts().authLoads, 1);
+  assert.equal(f.sockets[0].loggedOut, 0);
+});
+
+test('unavailable version stops before loading credentials or opening an outdated socket', async t => {
+  const f = await fixture(t, { fetchVersion: async () => { throw new Error('private upstream error'); } });
+  await assert.rejects(f.connection.start(), {
+    code: 'WHATSAPP_VERSION_UNAVAILABLE',
+    message: /Could not fetch the current WhatsApp Web version/,
+  });
+  assert.deepEqual(f.errors, ['WHATSAPP_VERSION_UNAVAILABLE']);
+  assert.equal(f.sockets.length, 0);
+  assert.equal(f.counts().authLoads, 0);
+  assert.doesNotMatch(f.logs.join('\n'), /private upstream/);
+});
+
+test('stopping during version discovery cannot start a late WhatsApp connection', async t => {
+  let ready;
+  let entered;
+  const enteredFetch = new Promise(resolve => { entered = resolve; });
+  const f = await fixture(t, { fetchVersion: () => { entered(); return new Promise(resolve => { ready = resolve; }); } });
+  const starting = f.connection.start();
+  await enteredFetch;
+  const stopping = f.connection.stop();
+  ready([2, 3000, 1057620564]);
+  await Promise.all([starting, stopping]);
+  assert.equal(f.sockets.length, 0);
+  assert.equal(f.counts().authLoads, 0);
 });

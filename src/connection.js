@@ -1,6 +1,7 @@
 import { chmod, lstat, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeJid } from './adapter.js';
+import { fetchWhatsAppVersion } from './whatsapp-version.js';
 
 async function loadBaileys() {
   const [baileys, { default: pino }] = await Promise.all([
@@ -32,6 +33,7 @@ export function createWhatsAppConnection({
   log = NOOP,
   getMessage = async () => undefined,
   loadDependencies = loadBaileys,
+  fetchVersion = fetchWhatsAppVersion,
   setTimeoutImpl = setTimeout,
   clearTimeoutImpl = clearTimeout,
   maxReconnectAttempts = 10,
@@ -39,7 +41,7 @@ export function createWhatsAppConnection({
   reconnectMaxMs = 30_000,
 } = {}) {
   if (typeof authDir !== 'string' || !authDir.trim()) throw new TypeError('WA_AUTH_DIR must be a directory path.');
-  for (const callback of [onMessages, onReplayMessages, onMessageChanges, onChatMessagesDeleted, onOpen, onQR, onDisconnect, onFatal, log, getMessage, loadDependencies, setTimeoutImpl, clearTimeoutImpl]) {
+  for (const callback of [onMessages, onReplayMessages, onMessageChanges, onChatMessagesDeleted, onOpen, onQR, onDisconnect, onFatal, log, getMessage, loadDependencies, fetchVersion, setTimeoutImpl, clearTimeoutImpl]) {
     if (typeof callback !== 'function') throw new TypeError('Connection callbacks must be functions.');
   }
   if (!Number.isSafeInteger(maxReconnectAttempts) || maxReconnectAttempts < 0
@@ -51,6 +53,7 @@ export function createWhatsAppConnection({
   const directory = path.resolve(authDir);
   let deps;
   let auth;
+  let version;
   let current;
   let cleanup;
   let generation = 0;
@@ -129,6 +132,7 @@ export function createWhatsAppConnection({
     await Promise.allSettled([...closing]);
     if (stopped || failed) return;
     const socket = deps.makeSocket({
+      version: [...version],
       auth: {
         creds: auth.state.creds,
         keys: deps.cacheKeys(auth.state.keys, deps.logger),
@@ -235,11 +239,22 @@ export function createWhatsAppConnection({
         if (stopped) return;
         deps = await loadDependencies();
         if (stopped) return;
+        try {
+          version = await fetchVersion();
+        } catch {
+          throw Object.assign(new Error('Could not fetch the current WhatsApp Web version. Check outbound access to raw.githubusercontent.com and restart the bot.'), { code: 'WHATSAPP_VERSION_UNAVAILABLE' });
+        }
+        if (stopped) return;
+        note(`Using WhatsApp Web version ${version.join('.')}.`);
         auth = await deps.useAuthState(directory);
         if (stopped) return;
         await connect();
-      } catch {
+      } catch (error) {
         if (stopped) return;
+        if (error?.code === 'WHATSAPP_VERSION_UNAVAILABLE') {
+          fail('WHATSAPP_VERSION_UNAVAILABLE');
+          throw error;
+        }
         fail('WHATSAPP_START_FAILED');
         throw Object.assign(new Error('Could not start WhatsApp. Check the Baileys installation and private authentication directory.'), { code: 'WHATSAPP_START_FAILED' });
       }

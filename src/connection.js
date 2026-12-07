@@ -189,6 +189,13 @@ export function createWhatsAppConnection({
       if (update?.connection !== 'close') return;
       const status = update.lastDisconnect?.error?.output?.statusCode
         ?? update.lastDisconnect?.error?.statusCode;
+      // Log bounded diagnostic metadata, never the raw disconnect error.
+      const safeStatus = Number.isSafeInteger(status) && status >= 100 && status <= 999
+        ? status : 'unknown';
+      const reason = Object.entries(deps.reasons)
+        .filter(([name, value]) => /^[A-Za-z]+$/.test(name) && typeof value === 'number' && value === safeStatus)
+        .map(([name]) => name).join('/') || 'unknown';
+      note(`WhatsApp connection closed (status ${safeStatus}; reason ${reason}).`);
       retireSocket();
       invoke(onDisconnect, [], 'Could not complete WhatsApp disconnect cleanup.');
       const fatal = new Map([
